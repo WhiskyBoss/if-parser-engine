@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>互動小說解析引擎 IF Parser Engine</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0d1512;color:#e6f4ec}
+header{max-width:1000px;margin:auto;padding:20px 16px 6px}h1{margin:0;font-size:clamp(22px,5vw,34px)}
+.sub{color:#a9cbb8;line-height:1.65}main{max-width:1000px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+.card{background:#15231c;border:1px solid #2b4a39;border-radius:14px;padding:16px}
+#transcript{background:#08100c;border:1px solid #2b4a39;border-radius:10px;padding:14px;height:380px;overflow:auto;
+font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;line-height:1.65;white-space:pre-wrap}
+.cmd{color:#7ee2a8}.sys{color:#fbbf24}
+.row{display:flex;gap:8px;margin-top:10px}input{flex:1;background:#08100c;color:#fff;border:1px solid #3a6350;border-radius:9px;padding:12px;font-size:16px}
+button{background:#22c55e;color:#04150a;border:0;border-radius:9px;padding:10px 16px;font-weight:800;cursor:pointer}
+button.alt{background:#234434;color:#d9f5e5}.chips{display:flex;flex-wrap:wrap;gap:7px}.chips button{font-weight:600;padding:7px 11px}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #2b4a39;padding:6px;text-align:left}
+code{background:#08100c;padding:1px 6px;border-radius:5px}footer{max-width:1000px;margin:auto;padding:0 16px 28px;color:#93b6a2;font-size:13px;line-height:1.7}
+</style></head><body>
+<header><h1>⌨️ 互動小說解析引擎</h1><p class="sub">IF Parser Engine — 經典文字冒險解析器：詞彙表與文法（verb grammar）、指稱消歧（referent disambiguation）、容器／支撐物世界模型（container / supporter）、可見範圍規則（scope）。輸入英文指令遊玩範例世界「霧港燈塔」（範例／教學模型）。</p></header>
+<main>
+<section class="card"><div id="transcript" aria-live="polite"></div>
+<div class="row"><input id="inp" placeholder="輸入指令，例如：take brass key" autocomplete="off"><button id="go">送出</button><button class="alt" id="reset">重來</button></div>
+<p class="sub">試試：</p><div class="chips" id="chips"></div></section>
+
+<section class="card"><h2>文法與詞彙（教學模型）</h2>
+<table><tr><th>文法型式</th><th>說明</th><th>範例</th></tr>
+<tr><td><code>VERB</code></td><td>無受詞</td><td>look / inventory (i)</td></tr>
+<tr><td><code>VERB NOUN-PHRASE</code></td><td>形容詞＋名詞，可加 the/a</td><td>take brass key、examine old map</td></tr>
+<tr><td><code>VERB NP PREP NP</code></td><td>介系詞片語：in/on/under/with/to</td><td>put coin in wooden box、unlock door with key</td></tr>
+<tr><td><code>GO DIRECTION</code> / 方向</td><td>n/s/e/w/up/down 及全名</td><td>north、go east</td></tr>
+<tr><td><code>VERB ALL</code> / <code>VERB IT</code></td><td>全稱量詞與代名詞（指上一個受詞）</td><td>take all、drop it</td></tr>
+<tr><td>消歧回覆</td><td>同名多物時引擎反問，下一句只需回答形容詞</td><td>take key →「哪一把？」→ brass</td></tr></table>
+<p class="sub"><b>Scope 規則：</b>可見物＝目前房間地面物＋隨身物＋開啟容器內容物＋支撐物上物品（遞迴）；關閉容器內容物不可見、不可操作；其他房間物品不在 scope。未在 scope 的名詞會回「你看不到那個」——即使它真的存在於世界中。</p>
+<p class="sub"><b>世界模型：</b>物件有 container（可裝、須開啟取物）/ supporter（可放上、永遠可見）/ openable / lockable / portable / scenery 屬性；動作會檢查前置條件（鎖著的門不能開、固定物不能拿、不能把容器放進自己裡面）。</p></section>
+
+<section class="card"><h2>解析器內部狀態（即時）</h2><div id="debug"></div></section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之教學模型／示意工具，範例世界與文法為簡化示意，不代表任何商業互動小說引擎之完整規格。所有運算皆在本機瀏覽器執行，不上傳任何資料。</footer>
+<script>
+"use strict";
+/* ---------- 世界模型 ---------- */
+function obj(id,name,adjs,nouns,opts){opts=opts||{};return {id:id,name:name,adjectives:adjs,nouns:nouns,
+container:!!opts.container,supporter:!!opts.supporter,openable:!!opts.openable,open:opts.open!==false&&!opts.closed,
+locked:!!opts.locked,keyId:opts.keyId||null,portable:opts.portable!==false,scenery:!!opts.scenery,
+desc:opts.desc||"",parent:opts.parent||null};}
+function createWorld(){
+var rooms={
+dock:{id:"dock",name:"霧港碼頭",desc:"霧氣瀰漫的碼頭。北邊是燈塔小屋，東邊有一間倉庫。",exits:{north:"cottage",east:"warehouse"}},
+cottage:{id:"cottage",name:"燈塔小屋",desc:"溫暖的小屋，牆上掛著海圖。南邊回碼頭，西邊是上鎖的燈塔門。",exits:{south:"dock",west:"lighthouse"}},
+warehouse:{id:"warehouse",name:"倉庫",desc:"堆滿木箱的倉庫。西邊回碼頭。",exits:{west:"dock"}},
+lighthouse:{id:"lighthouse",name:"燈塔頂層",desc:"巨大的燈具靜靜矗立，等待被點亮。東邊下樓回小屋。",exits:{east:"cottage"}}
+};
+var objects={};
+function add(o){objects[o.id]=o;}
+add(obj("brassKey","黃銅鑰匙",["brass"],["key"],{parent:"dock",desc:"一把沉甸甸的黃銅鑰匙。"}));
+add(obj("ironKey","鐵鑰匙",["iron"],["key"],{parent:"warehouse",desc:"一把生鏽的鐵鑰匙。"}));
+add(obj("woodBox","木盒",["wooden","wood"],["box"],{container:true,openable:true,closed:true,parent:"dock",desc:"一個木盒。"}));
+add(obj("coin","金幣",["gold","golden"],["coin"],{parent:"woodBox",desc:"一枚閃亮的金幣。"}));
+add(obj("table","木桌",["wooden","wood"],["table"],{supporter:true,portable:false,scenery:true,parent:"cottage",desc:"一張木桌。"}));
+add(obj("map","舊海圖",["old"],["map","chart"],{parent:"table",desc:"海圖標著霧港的暗礁。"}));
+add(obj("lamp","油燈",["oil"],["lamp","lantern"],{parent:"table",desc:"一盞可以提著走的油燈。"}));
+add(obj("crate","大木箱",["large","big"],["crate","box"],{container:true,openable:true,closed:true,portable:false,parent:"warehouse",desc:"一個大木箱。"}));
+add(obj("rope","繩索",[],["rope"],{parent:"crate",desc:"一捆結實的繩索。"}));
+add(obj("door","燈塔門",["lighthouse"],["door"],{openable:true,closed:true,locked:true,keyId:"brassKey",portable:false,scenery:true,parent:"cottage",desc:"通往燈塔的門，鎖著。"}));
+add(obj("beacon","燈塔燈具",[],["beacon","light"],{portable:false,scenery:true,parent:"lighthouse",desc:"需要油燈點亮的燈具。"}));
+return {rooms:rooms,objects:objects,playerRoom:"dock",inventory:[],pending:null,lastObject:null,moves:0,won:false};
+}
+/* ---------- Scope：遞迴可見物 ---------- */
+function childrenOf(world,parentId){return Object.keys(world.objects).map(function(k){return world.objects[k];})
+.filter(function(o){return o.parent===parentId;});}
+function scopeObjects(world){
+var seen={},out=[];
+function visit(parentId,accessible){
+childrenOf(world,parentId).forEach(function(o){
+if(seen[o.id])return;seen[o.id]=1;out.push(o);
+// 容器關閉 -> 內容物不在 scope；支撐物永遠可見
+if(o.container&&!o.open)return;
+if(o.container||o.supporter)visit(o.id,true);
+});
+}
+visit(world.playerRoom,true);
+world.inventory.forEach(function(id){var o=world.objects[id];if(o&&!seen[id]){seen[id]=1;out.push(o);
+if(o.container&&o.open)visit(id,true); if(o.supporter)visit(id,true);}});
+return out;
+}
+function isHeld(world,id){return world.inventory.indexOf(id)>=0;}
+function isVisible(world,id){return scopeObjects(world).some(function(o){return o.id===id;});}
+/* ---------- 詞彙與解析 ---------- */
+var VERBS={take:"take",get:"take",grab:"take",drop:"drop",put:"put",insert:"put",place:"put",
+open:"open",close:"close",unlock:"unlock",lock:"lock",examine:"examine",x:"examine",look:"look",l:"look",
+inventory:"inventory",i:"inventory",go:"go",walk:"go",give:"give",light:"light",read:"read",search:"search",wait:"wait",z:"wait"};
+var DIRS={n:"north",north:"north",s:"south",south:"south",e:"east",east:"east",w:"west",west:"west",u:"up",up:"up",d:"down",down:"down"};
+var PREPS=["in","into","on","onto","under","with","to","from"];
+function tokenize(s){return String(s||"").toLowerCase().replace(/[^a-z\s]/g," ").split(/\s+/)
+.filter(function(t){return t&&t!=="the"&&t!=="a"&&t!=="an"&&t!=="please";});}
+// 名詞片語 -> scope 內符合者（形容詞必須全符合，名詞必須符合）
+function matchNounPhrase(world,tokens){
+if(!tokens.length)return [];
+if(tokens.length===1&&tokens[0]==="it")return world.lastObject&&isVisible(world,world.lastObject)?[world.objects[world.lastObject]]:[];
+var noun=tokens[tokens.length-1],adjs=tokens.slice(0,-1);
+return scopeObjects(world).filter(function(o){
+return o.nouns.indexOf(noun)>=0&&adjs.every(function(a){return o.adjectives.indexOf(a)>=0;});});
+}
+function describeRoom(world){
+var r=world.rooms[world.playerRoom],lines=["["+r.name+"]",r.desc];
+var here=scopeObjects(world).filter(function(o){return o.parent===world.playerRoom&&!o.scenery;});
+if(here.length)lines.push("你看到："+here.map(function(o){return o.name;}).join("、")+"。");
+scopeObjects(world).forEach(function(o){
+if((o.container&&o.open||o.supporter)&&o.parent===world.playerRoom){
+var inner=childrenOf(world,o.id);
+if(inner.length)lines.push(o.name+(o.container?"裡面":"上面")+"有："+inner.map(function(x){return x.name;}).join("、")+"。");}});
+lines.push("出口："+Object.keys(r.exits).join(", ")+"。");
+return lines.join("\n");
+}
+/* 解析並執行一條指令。回傳 {output, verb, objectId, ambiguous:[ids]}。
+消歧：多個符合 -> 設定 world.pending，下一條輸入視為形容詞回答。 */
+function parseCommand(world,input){
+var tokens=tokenize(input);
+function res(output,extra){var r={output:output,verb:null,objectId:null,ambiguous:[]};
+if(extra)Object.keys(extra).forEach(function(k){r[k]=extra[k];});return r;}
+if(!tokens.length)return res("（請輸入指令，例如 take brass key）");
+// 消歧回覆：pending 存在且輸入不是完整動詞句
+if(world.pending&&!VERBS[tokens[0]]&&!DIRS[tokens[0]]){
+var cands=world.pending.candidates.map(function(id){return world.objects[id];})
+.filter(function(o){return tokens.every(function(t){return o.adjectives.indexOf(t)>=0||o.nouns.indexOf(t)>=0;});});
+if(cands.length===1){var p=world.pending;world.pending=null;
+return execute(world,p.verb,cands[0],p.prep,p.secondId);}
+if(cands.length>1)return res("還是分不清，你指的是哪一個？"+cands.map(function(o){return o.name;}).join("、"),
+{ambiguous:cands.map(function(o){return o.id;})});
+world.pending=null;return res("那不是其中一個選項，指令取消。");
+}
+world.pending=null;
+if(DIRS[tokens[0]]&&tokens.length===1)return goDir(world,DIRS[tokens[0]]);
+var verb=VERBS[tokens[0]];
+if(!verb)return res("我不懂「"+tokens[0]+"」這個動詞。試試 take / open / examine / look / go。");
+var rest=tokens.slice(1);
+if(verb==="look"&&!rest.length)return res(describeRoom(world),{verb:"look"});
+if(verb==="inventory")return res(world.inventory.length?
+"你帶著："+world.inventory.map(function(id){return world.objects[id].name;}).join("、")+"。":"你兩手空空。",{verb:"inventory"});
+if(verb==="wait")return res("時間靜靜流逝。",{verb:"wait"});
+if(verb==="go"){if(rest.length&&DIRS[rest[0]])return goDir(world,DIRS[rest[0]]);
+return res("往哪個方向？（north/south/east/west）",{verb:"go"});}
+if(verb==="look"&&rest[0]==="at")rest=rest.slice(1);
+if(!rest.length)return res("你想"+tokens[0]+"什麼？",{verb:verb});
+// 切介系詞片語
+var prepIdx=-1,prep=null;
+for(var i=1;i<rest.length;i++)if(PREPS.indexOf(rest[i])>=0){prepIdx=i;prep=rest[i];break;}
+var np1=prepIdx>=0?rest.slice(0,prepIdx):rest;
+var np2=prepIdx>=0?rest.slice(prepIdx+1):[];
+if(np1.length===1&&np1[0]==="all"&&(verb==="take"||verb==="drop")){
+var targets=verb==="take"?scopeObjects(world).filter(function(o){return o.portable&&!isHeld(world,o.id)&&o.parent!==world.playerRoom||(o.portable&&o.parent===world.playerRoom);})
+:world.inventory.map(function(id){return world.objects[id];});
+targets=targets.filter(function(o){return o.portable;});
+if(!targets.length)return res("沒有可以"+(verb==="take"?"拿":"放下")+"的東西。",{verb:verb});
+var msgs=targets.map(function(o){return execute(world,verb,o,null,null).output;});
+return res(msgs.join("\n"),{verb:verb});
+}
+var m1=matchNounPhrase(world,np1);
+if(!m1.length)return res("你看不到「"+np1.join(" ")+"」。（可能不在目前範圍，或在關閉的容器裡）",{verb:verb});
+var second=null;
+if(np2.length){var m2=matchNounPhrase(world,np2);
+if(!m2.length)return res("你看不到「"+np2.join(" ")+"」。",{verb:verb});
+if(m2.length>1){world.pending={verb:verb,candidates:m2.map(function(o){return o.id;}),prep:prep,secondId:null,firstId:m1[0].id};
+return res("你指的是哪一個？"+m2.map(function(o){return o.name;}).join("、"),{verb:verb,ambiguous:m2.map(function(o){return o.id;})});}
+second=m2[0];}
+if(m1.length>1){world.pending={verb:verb,candidates:m1.map(function(o){return o.id;}),prep:prep,secondId:second?second.id:null};
+return res("你指的是哪一個？"+m1.map(function(o){return o.name;}).join("、")+"（回答形容詞即可）",
+{verb:verb,ambiguous:m1.map(function(o){return o.id;})});}
+return execute(world,verb,m1[0],prep,second?second.id:null);
+}
+function goDir(world,dir){
+var room=world.rooms[world.playerRoom];
+if(dir==="west"&&world.playerRoom==="cottage"){
+var door=world.objects.door;
+if(door.locked)return {output:"燈塔門鎖著，過不去。",verb:"go",objectId:"door",ambiguous:[]};
+if(!door.open)return {output:"燈塔門關著，先 open door。",verb:"go",objectId:"door",ambiguous:[]};}
+var dest=room.exits[dir];
+if(!dest)return {output:"那個方向沒有路。",verb:"go",objectId:null,ambiguous:[]};
+world.playerRoom=dest;world.moves++;
+return {output:describeRoom(world),verb:"go",objectId:null,ambiguous:[]};
+}
+function execute(world,verb,o,prep,secondId){
+function res(output){return {output:output,verb:verb,objectId:o.id,ambiguous:[]};}
+world.lastObject=o.id;world.moves++;
+var second=secondId?world.objects[secondId]:null;
+if(verb==="examine"||verb==="read"||verb==="search"){
+var s=o.desc||o.name;
+if(o.container)s+=o.open?"（開著"+(childrenOf(world,o.id).length?"，裡面有："+childrenOf(world,o.id).map(function(x){return x.name;}).join("、"):"，是空的")+"）":"（關著）";
+if(o.supporter&&childrenOf(world,o.id).length)s+=" 上面有："+childrenOf(world,o.id).map(function(x){return x.name;}).join("、")+"。";
+if(o.locked)s+=" 它鎖著。";
+return res(s);}
+if(verb==="take"){
+if(isHeld(world,o.id))return res("你已經拿著"+o.name+"了。");
+if(!o.portable||o.scenery)return res(o.name+"固定住了，拿不起來。");
+o.parent="inventory";world.inventory.push(o.id);return res("你拿起了"+o.name+"。");}
+if(verb==="drop"){
+if(!isHeld(world,o.id))return res("你沒有拿著"+o.name+"。");
+world.inventory=world.inventory.filter(function(id){return id!==o.id;});
+o.parent=world.playerRoom;return res("你放下了"+o.name+"。");}
+if(verb==="open"){
+if(!o.openable&&!o.container)return res(o.name+"不能打開。");
+if(o.locked)return res(o.name+"鎖著，打不開。");
+if(o.open)return res(o.name+"已經開著了。");
+o.open=true;var inner=childrenOf(world,o.id);
+return res("你打開了"+o.name+(inner.length?"，裡面有："+inner.map(function(x){return x.name;}).join("、")+"。":"，裡面是空的。"));}
+if(verb==="close"){
+if(!o.openable&&!o.container)return res(o.name+"不能關上。");
+if(!o.open)return res(o.name+"已經關著了。");
+o.open=false;return res("你關上了"+o.name+"。");}
+if(verb==="unlock"||verb==="lock"){
+if(!second)return res("用什麼"+(verb==="unlock"?"解鎖":"上鎖")+"？（例如 unlock door with brass key）");
+if(o.keyId!==second.id)return res(second.name+"不合這把鎖。");
+if(!isHeld(world,second.id))return res("你必須先拿著"+second.name+"。");
+if(verb==="unlock"){if(!o.locked)return res(o.name+"本來就沒鎖。");o.locked=false;return res("你用"+second.name+"解開了"+o.name+"的鎖。");}
+if(o.locked)return res(o.name+"已經鎖著了。");o.locked=true;o.open=false;return res("你鎖上了"+o.name+"。");}
+if(verb==="put"){
+if(!second)return res("把"+o.name+"放進／放在哪裡？（put X in/on Y）");
+if(!isHeld(world,o.id))return res("你必須先拿著"+o.name+"。");
+if(second.id===o.id)return res("不能把東西放進它自己裡面。");
+// 防止容器巢狀循環：second 不可在 o 之內
+var p=second;while(p){if(p.id===o.id)return res("那會形成不可能的巢狀循環。");p=world.objects[p.parent];}
+if(prep==="on"||prep==="onto"){if(!second.supporter)return res(second.name+"上面放不了東西（不是支撐物）。");}
+else{if(!second.container)return res(second.name+"不是容器，裝不了東西。");
+if(!second.open)return res(second.name+"關著，先打開它。");}
+world.inventory=world.inventory.filter(function(id){return id!==o.id;});
+o.parent=second.id;
+return res("你把"+o.name+(second.supporter&&prep!=="in"?"放在":"放進")+second.name+(second.supporter&&prep!=="in"?"上面。":"裡面。"));}
+if(verb==="give")return res("這裡沒有人可以給。");
+if(verb==="light"){
+if(o.id==="beacon"){if(!isHeld(world,"lamp"))return res("你需要油燈才能點亮燈具。");
+world.won=true;return res("🔆 你用油燈點亮了燈塔！霧港的船隻安全了。你贏了！（共 "+world.moves+" 步）");}
+if(o.id==="lamp")return res("油燈亮了起來，暖暖的。");
+return res(o.name+"點不亮。");}
+if(verb==="look")return res(o.desc||o.name);
+return res("你不能對"+o.name+"做那件事。");
+}
+/* ---------- UI ---------- */
+var world=createWorld();
+var transcript=document.getElementById("transcript");
+function print(text,cls){var d=document.createElement("div");if(cls)d.className=cls;d.textContent=text;transcript.appendChild(d);transcript.scrollTop=transcript.scrollHeight;}
+function debug(){document.getElementById("debug").innerHTML=
+"<table><tr><th>項目</th><th>值</th></tr>"+
+"<tr><td>目前房間</td><td>"+world.rooms[world.playerRoom].name+" ("+world.playerRoom+")</td></tr>"+
+"<tr><td>Scope 可見物</td><td>"+scopeObjects(world).map(function(o){return o.name;}).join("、")+"</td></tr>"+
+"<tr><td>隨身物</td><td>"+(world.inventory.map(function(id){return world.objects[id].name;}).join("、")||"（空）")+"</td></tr>"+
+"<tr><td>代名詞 it</td><td>"+(world.lastObject?world.objects[world.lastObject].name:"—")+"</td></tr>"+
+"<tr><td>待消歧</td><td>"+(world.pending?world.pending.candidates.join(", "):"—")+"</td></tr>"+
+"<tr><td>步數</td><td>"+world.moves+"</td></tr></table>";}
+function submit(cmd){cmd=(cmd||"").trim();if(!cmd)return;print("> "+cmd,"cmd");
+var r=parseCommand(world,cmd);print(r.output,r.ambiguous&&r.ambiguous.length?"sys":null);debug();}
+document.getElementById("go").addEventListener("click",function(){var i=document.getElementById("inp");submit(i.value);i.value="";i.focus();});
+document.getElementById("inp").addEventListener("keydown",function(e){if(e.key==="Enter"){submit(e.target.value);e.target.value="";}});
+document.getElementById("reset").addEventListener("click",function(){world=createWorld();transcript.innerHTML="";start();});
+var EXAMPLES=["look","take brass key","open wooden box","take coin","north","take lamp","unlock door with brass key","open door","west","light beacon","inventory"];
+var chips=document.getElementById("chips");
+EXAMPLES.forEach(function(c){var b=document.createElement("button");b.className="alt";b.textContent=c;
+b.addEventListener("click",function(){submit(c);});chips.appendChild(b);});
+function start(){print("霧港燈塔 — 一個解析器示範（範例世界）\n輸入 help 式指令：look / take / open / examine / go。目標：點亮燈塔。","sys");
+print(describeRoom(world));debug();}
+start();
+window.__app={createWorld:createWorld,parseCommand:parseCommand,scopeObjects:scopeObjects,matchNounPhrase:matchNounPhrase,
+tokenize:tokenize,describeRoom:describeRoom,isVisible:isVisible,childrenOf:childrenOf,
+getWorld:function(){return world;}};
+</script></body></html>
